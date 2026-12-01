@@ -98,6 +98,14 @@ class RawStatics(
     }
 }
 
+/** Exposure details written into a saved photo's EXIF (null = unknown). */
+class ShotInfo(
+    val iso: Int? = null,
+    val exposureNs: Long? = null,
+    val fNumber: Float? = null,
+    val focalMm: Float? = null
+)
+
 /** One RAW frame copied out of CameraX (so the ImageProxy can close quickly). */
 class RawFrame(
     val width: Int,
@@ -133,7 +141,7 @@ class HiQProcessor(
     private val statics: RawStatics,
     private val store: CaptureResultStore,
     private val evBias: Float,
-    private val zoom: Float = 1f
+    val zoom: Float = 1f
 ) {
     class Result(val pixels: IntArray, val width: Int, val height: Int, val rotation: Int)
 
@@ -154,6 +162,10 @@ class HiQProcessor(
     private var failure: Throwable? = null
 
     var frames = 0
+        private set
+
+    /** Exposure details of the reference frame, for the saved JPEG's EXIF. */
+    var shotInfo: ShotInfo? = null
         private set
 
     /** Where the developing metadata came from: frame, preview or none. */
@@ -266,10 +278,10 @@ class HiQProcessor(
                 ?.takeIf { RawPipeline.isPlausibleCcm(it) }
             ?: floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
 
-        // The shading map covers the full frame; on a centre crop (zoom) it
-        // would over-correct the crop's edges, and the centre barely vignettes,
-        // so it is only used at 1x.
-        val shading = if (cropped) null else
+        // The shading map covers the full frame; for a centre crop (zoom) the
+        // part of the map under the crop is used, so zoomed corners are
+        // corrected as much as they need.
+        val fullShading =
             result?.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
             ?.let { map ->
                 val cols = map.columnCount
@@ -284,6 +296,16 @@ class HiQProcessor(
                     RawPipeline.Shading(cols, rows, g)
                 }
             }
+        val shading = fullShading?.let {
+            if (cropped) RawPipeline.cropShading(it, frame.width, frame.height, w, h) else it
+        }
+
+        shotInfo = ShotInfo(
+            iso = result?.get(CaptureResult.SENSOR_SENSITIVITY),
+            exposureNs = result?.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+            fNumber = result?.get(CaptureResult.LENS_APERTURE),
+            focalMm = result?.get(CaptureResult.LENS_FOCAL_LENGTH)
+        )
 
         var noiseS: Float? = null
         var noiseO: Float? = null

@@ -50,7 +50,10 @@ import androidx.core.content.ContextCompat
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.Rect
 import androidx.camera.core.ImageProxy
+import androidx.exifinterface.media.ExifInterface
+import java.io.ByteArrayInputStream
 import com.dennis.s23camera.databinding.ActivityMainBinding
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -92,6 +95,12 @@ class MainActivity : AppCompatActivity() {
     private var zoomSliderTracking = false
     private var gestureHadPinch = false
     private var pinchZoomRatio = 1f
+
+    // Hi-Q zoom (1x-HIQ_MAX_ZOOM). The camera itself stays at 1x in Hi-Q so
+    // the RAW always comes from the main sensor (from 3x up the phone would
+    // otherwise hand over to the telephoto, and below 1x to the ultra-wide);
+    // the zoom is a centre crop of the preview and of the RAW.
+    private var hiQZoom = 1f
 
     private var exposureLower = 0
     private var exposureUpper = 0
@@ -174,6 +183,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         cameraExecutor = Executors.newSingleThreadExecutor()
+        live = this
 
         restoreState(savedInstanceState)
         setupControls()
@@ -216,7 +226,7 @@ class MainActivity : AppCompatActivity() {
         outState.putInt(STATE_FLASH, flashMode)
         outState.putInt(STATE_TIMER, timerSeconds)
         outState.putBoolean(STATE_GRID, gridEnabled)
-        outState.putFloat(STATE_ZOOM, currentZoomRatio)
+        outState.putFloat(STATE_ZOOM, shownZoom())
         outState.putInt(STATE_EV, currentExposureIndex)
         outState.putString(STATE_LOOK, currentLook.name)
         outState.putBoolean(STATE_HIQ, hiQEnabled)
@@ -237,8 +247,14 @@ class MainActivity : AppCompatActivity() {
         hiQEnabled = state.getBoolean(STATE_HIQ, false)
 
         val zoom = state.getFloat(STATE_ZOOM, 1f)
-        pendingZoomRatio = zoom
-        currentZoomRatio = zoom
+        if (hiQEnabled) {
+            hiQZoom = zoom.coerceIn(1f, HIQ_MAX_ZOOM)
+            pendingZoomRatio = null
+            currentZoomRatio = 1f
+        } else {
+            pendingZoomRatio = zoom
+            currentZoomRatio = zoom
+        }
         pendingExposureIndex = state.getInt(STATE_EV, 0)
     }
 
@@ -264,6 +280,11 @@ class MainActivity : AppCompatActivity() {
 
         binding.evResetButton.setOnClickListener { resetExposure() }
 
+        // The Hi-Q preview crop depends on the preview's size.
+        binding.previewView.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+            if (r - l != orr - ol || b - t != ob - ot) applyHiQPreviewZoom()
+        }
+
         binding.zoomSlider.max = ZOOM_SLIDER_STEPS
         binding.zoomSlider.progress = 0
 
@@ -286,7 +307,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {
                     zoomSliderTracking = false
                     binding.zoomSlider.progress =
-                        zoomToSliderProgress(currentZoomRatio)
+                        zoomToSliderProgress(shownZoom())
                 }
             }
         )
@@ -321,7 +342,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
                     gestureHadPinch = true
-                    pinchZoomRatio = currentZoomRatio
+                    pinchZoomRatio = shownZoom()
                     return isZoomAdjustable()
                 }
 
@@ -330,7 +351,7 @@ class MainActivity : AppCompatActivity() {
 
                     pinchZoomRatio =
                         (pinchZoomRatio * detector.scaleFactor)
-                            .coerceIn(minZoomRatio, maxZoomRatio)
+                            .coerceIn(effMinZoom(), effMaxZoom())
 
                     setZoomRatioSafely(pinchZoomRatio)
                     return true
@@ -339,7 +360,12 @@ class MainActivity : AppCompatActivity() {
         )
 
         binding.previewView.setOnTouchListener { view, event ->
-            scaleDetector.onTouchEvent(event)
+            // Pinch is measured on screen: in Hi-Q the preview itself is
+            // scaled, and its own coordinates shrink as it zooms.
+            val onScreen = MotionEvent.obtain(event)
+            onScreen.transform(view.matrix)
+            scaleDetector.onTouchEvent(onScreen)
+            onScreen.recycle()
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> gestureHadPinch = false
@@ -499,14 +525,14 @@ class MainActivity : AppCompatActivity() {
             configureExposureControl()
             applyModeSpecificCameraControls()
             applyPreviewLook()
+            applyHiQPreviewZoom()
             updateUi()
 
         } catch (e: Exception) {
             Log.e(TAG, "Camera binding failed", e)
 
             if (hiQEnabled) {
-                hiQEnabled = false
-                updateHiQButton()
+                disableHiQ()
                 mainHandler.post { bindCamera() }
                 Toast.makeText(
                     this,
@@ -612,10 +638,11 @@ class MainActivity : AppCompatActivity() {
                 return@observe
             }
 
-            // Hi-Q zooms by cropping the RAW, so cap it at HIQ_MAX_ZOOM and
-            // keep it on the main sensor (no lens switch).
-            if (hiQEnabled && currentZoomRatio > effMaxZoom() + 0.01f) {
-                camera?.cameraControl?.setZoomRatio(effMaxZoom())
+            // Hi-Q keeps the camera at 1x (main sensor); its zoom is a crop.
+            if (hiQEnabled && abs(currentZoomRatio - 1f) > 0.01f &&
+                minZoomRatio <= 1f && maxZoomRatio >= 1f
+            ) {
+                camera?.cameraControl?.setZoomRatio(1f)
                 return@observe
             }
 
@@ -631,18 +658,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            if (!zoomSliderTracking) {
-                binding.zoomSlider.progress =
-                    zoomToSliderProgress(currentZoomRatio)
-            }
-
-            binding.zoomLabel.text =
-                String.format(
-                    Locale.US,
-                    "%.1fx",
-                    currentZoomRatio
-                )
-
+            updateZoomReadout()
             updateZoomControlsEnabled()
             updateLensShortcutAvailability()
             highlightNearestLensShortcut()
@@ -684,19 +700,76 @@ class MainActivity : AppCompatActivity() {
     private fun isZoomAdjustable(): Boolean =
         camera != null &&
             currentMode != "Macro" &&
-            effMaxZoom() > minZoomRatio + 0.01f
+            effMaxZoom() > effMinZoom() + 0.01f
 
-    // In Hi-Q the digital zoom is a RAW crop, capped so it stays usable.
-    private fun effMaxZoom(): Float =
-        if (hiQEnabled) minOf(HIQ_MAX_ZOOM, maxZoomRatio) else maxZoomRatio
+    // The zoom the user sees: Hi-Q's own crop zoom, or the camera's.
+    private fun shownZoom(): Float = if (hiQEnabled) hiQZoom else currentZoomRatio
+
+    // In Hi-Q the digital zoom is a RAW crop of the main sensor: 1x up to
+    // HIQ_MAX_ZOOM, never below 1x (that would be the ultra-wide).
+    private fun effMinZoom(): Float = if (hiQEnabled) 1f else minZoomRatio
+
+    private fun effMaxZoom(): Float = if (hiQEnabled) HIQ_MAX_ZOOM else maxZoomRatio
 
     private fun setZoomRatioSafely(target: Float) {
+        val bottom = effMinZoom()
         val top = effMaxZoom()
-        if (top <= minZoomRatio) return
+        if (top <= bottom) return
+
+        if (hiQEnabled) {
+            hiQZoom = target.coerceIn(bottom, top)
+            applyHiQPreviewZoom()
+            updateZoomReadout()
+            return
+        }
 
         camera?.cameraControl?.setZoomRatio(
-            target.coerceIn(minZoomRatio, top)
+            target.coerceIn(bottom, top)
         )
+    }
+
+    private fun updateZoomReadout() {
+        if (!zoomSliderTracking) {
+            binding.zoomSlider.progress = zoomToSliderProgress(shownZoom())
+        }
+        binding.zoomLabel.text = String.format(Locale.US, "%.1fx", shownZoom())
+    }
+
+    /**
+     * Hi-Q zoom on screen: the preview is scaled about its centre and clipped
+     * back to its own frame, so it shows exactly the centre crop the RAW will
+     * be cut to. Outside Hi-Q the preview is left as it is.
+     */
+    private fun applyHiQPreviewZoom() {
+        val view = binding.previewView
+        val z = if (hiQEnabled) hiQZoom.coerceIn(1f, HIQ_MAX_ZOOM) else 1f
+        val w = view.width
+        val h = view.height
+        view.pivotX = w / 2f
+        view.pivotY = h / 2f
+        view.scaleX = z
+        view.scaleY = z
+        view.clipBounds =
+            if (z > 1.001f && w > 0 && h > 0) {
+                val cw = w / z
+                val ch = h / z
+                Rect(
+                    ((w - cw) / 2f).roundToInt(),
+                    ((h - ch) / 2f).roundToInt(),
+                    ((w + cw) / 2f).roundToInt(),
+                    ((h + ch) / 2f).roundToInt()
+                )
+            } else {
+                null
+            }
+    }
+
+    /** Turns Hi-Q off and puts the preview back to normal (no rebind). */
+    private fun disableHiQ() {
+        hiQEnabled = false
+        hiQZoom = 1f
+        applyHiQPreviewZoom()
+        updateHiQButton()
     }
 
     private fun updateZoomControlsEnabled() {
@@ -784,28 +857,30 @@ class MainActivity : AppCompatActivity() {
     // Logarithmic mapping: equal slider travel = equal zoom *factor*, so the
     // 0.6x–3x range gets as much of the slider as 3x–10x (or 10x–100x).
     private fun sliderProgressToZoom(progress: Int): Float {
+        val bottom = effMinZoom()
         val top = effMaxZoom()
-        if (top <= minZoomRatio || minZoomRatio <= 0f) {
-            return minZoomRatio
+        if (top <= bottom || bottom <= 0f) {
+            return bottom
         }
 
         val fraction =
             progress.coerceIn(0, ZOOM_SLIDER_STEPS) /
                 ZOOM_SLIDER_STEPS.toFloat()
 
-        return (minZoomRatio * (top / minZoomRatio).pow(fraction))
-            .coerceIn(minZoomRatio, top)
+        return (bottom * (top / bottom).pow(fraction))
+            .coerceIn(bottom, top)
     }
 
     private fun zoomToSliderProgress(zoom: Float): Int {
+        val bottom = effMinZoom()
         val top = effMaxZoom()
-        if (top <= minZoomRatio || minZoomRatio <= 0f) {
+        if (top <= bottom || bottom <= 0f) {
             return 0
         }
 
         val fraction =
-            ln(zoom.coerceIn(minZoomRatio, top) / minZoomRatio) /
-                ln(top / minZoomRatio)
+            ln(zoom.coerceIn(bottom, top) / bottom) /
+                ln(top / bottom)
 
         return (fraction * ZOOM_SLIDER_STEPS)
             .roundToInt()
@@ -1032,14 +1107,13 @@ class MainActivity : AppCompatActivity() {
         val ring = binding.focusIndicator
         ring.animate().cancel()
 
-        val previewLocation = IntArray(2)
-        val rootLocation = IntArray(2)
+        // x, y are in the preview's own coordinates; map them through its
+        // transform (Hi-Q zoom scales it) into the layout's coordinates.
+        val point = floatArrayOf(x, y)
+        binding.previewView.matrix.mapPoints(point)
 
-        binding.previewView.getLocationInWindow(previewLocation)
-        binding.root.getLocationInWindow(rootLocation)
-
-        val parentX = previewLocation[0] - rootLocation[0] + x
-        val parentY = previewLocation[1] - rootLocation[1] + y
+        val parentX = binding.previewView.left + point[0]
+        val parentY = binding.previewView.top + point[1]
 
         // A view that has never been laid out (visibility GONE) reports 0
         // width, which put the very first focus ring off-centre.
@@ -1082,10 +1156,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Hi-Q is rear-camera only.
-        if (hiQEnabled) {
-            hiQEnabled = false
-            updateHiQButton()
-        }
+        if (hiQEnabled) disableHiQ()
 
         lensFacing =
             if (lensFacing == CameraSelector.LENS_FACING_BACK) {
@@ -1166,10 +1237,7 @@ class MainActivity : AppCompatActivity() {
         currentMode = mode
 
         // Hi-Q belongs to Auto; other modes turn it off.
-        if (mode != "Photo" && hiQEnabled) {
-            hiQEnabled = false
-            updateHiQButton()
-        }
+        if (mode != "Photo" && hiQEnabled) disableHiQ()
 
         if (mode == "Night") {
             flashMode = ImageCapture.FLASH_MODE_OFF
@@ -1308,7 +1376,7 @@ class MainActivity : AppCompatActivity() {
             String.format(
                 Locale.US,
                 "%.1fx",
-                currentZoomRatio
+                shownZoom()
             )
 
         refreshStatusText()
@@ -1459,14 +1527,12 @@ class MainActivity : AppCompatActivity() {
                 override fun onImageSaved(
                     outputFileResults: ImageCapture.OutputFileResults
                 ) {
-                    if (isDestroyed) return
-
-                    finishCapture()
-
-                    outputFileResults.savedUri?.let { uri ->
-                        rememberLastPhoto(uri)
-                        loadThumbnailAsync(uri)
+                    val uri = outputFileResults.savedUri
+                    if (uri == null) {
+                        if (!isDestroyed) finishCapture()
+                        return
                     }
+                    deliverSaved(uri)
                 }
 
                 override fun onError(
@@ -1538,22 +1604,13 @@ class MainActivity : AppCompatActivity() {
                         cameraExecutor.execute {
                             val uri =
                                 try {
-                                    processAndSave(jpeg, rotation, lut)
+                                    processAndSave(jpeg, rotation, lut, lookLabel)
                                 } catch (e: Exception) {
                                     Log.e(TAG, "Look processing failed", e)
                                     null
                                 }
 
-                            runOnUiThread {
-                                if (isDestroyed) return@runOnUiThread
-                                finishCapture()
-                                if (uri != null) {
-                                    rememberLastPhoto(uri)
-                                    loadThumbnailAsync(uri)
-                                } else {
-                                    toastCaptureFailed()
-                                }
-                            }
+                            runOnUiThread { deliverSaved(uri) }
                         }
                     } catch (e: RejectedExecutionException) {
                         if (!isDestroyed) {
@@ -1584,13 +1641,23 @@ class MainActivity : AppCompatActivity() {
         return bytes
     }
 
-    // Decode -> rotate upright -> apply LUT -> write JPEG (quality 100).
-    // Runs on cameraExecutor, never the main thread.
+    // Decode -> rotate upright -> apply LUT -> write JPEG with the camera's
+    // own EXIF carried over. Runs on cameraExecutor, never the main thread.
     private fun processAndSave(
         jpeg: ByteArray,
         rotationDegrees: Int,
-        lut: LutLook
+        lut: LutLook,
+        lookLabel: String
     ): Uri? {
+        val taken = System.currentTimeMillis()
+        val original =
+            try {
+                ExifInterface(ByteArrayInputStream(jpeg))
+            } catch (e: Exception) {
+                Log.w(TAG, "Camera EXIF unreadable", e)
+                null
+            }
+
         val decoded =
             BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return null
 
@@ -1606,21 +1673,54 @@ class MainActivity : AppCompatActivity() {
                 decoded
             }
 
-        val looked = lut.applyToBitmap(upright)
+        val pool = Executors.newFixedThreadPool(
+            Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+        )
+        val looked =
+            try {
+                lut.applyToBitmap(upright, pool)
+            } finally {
+                pool.shutdown()
+            }
         if (looked != upright) upright.recycle()
 
-        return saveJpeg(looked)
+        return saveJpeg(looked, taken) { exif ->
+            copyCameraExif(original, exif)
+            if (original?.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL) == null) {
+                writeExifTime(exif, taken)
+            }
+            val software = original?.getAttribute(ExifInterface.TAG_SOFTWARE)
+            exif.setAttribute(
+                ExifInterface.TAG_SOFTWARE,
+                listOfNotNull(software, "S23 Ultra Camera ($lookLabel look)").joinToString("; ")
+            )
+        }
     }
 
-    // Writes the bitmap as a quality-100 JPEG to MediaStore and recycles it.
-    // Runs on cameraExecutor, never the main thread.
-    private fun saveJpeg(bitmap: Bitmap): Uri? {
+    // The camera's own capture details, carried over to the re-encoded JPEG.
+    // Size and orientation tags are left out: the new file is already upright.
+    private fun copyCameraExif(from: ExifInterface?, to: ExifInterface) {
+        from ?: return
+        for (tag in COPIED_EXIF_TAGS) {
+            from.getAttribute(tag)?.let { to.setAttribute(tag, it) }
+        }
+    }
+
+    // Writes the bitmap as a JPEG to MediaStore, then its EXIF, and recycles
+    // the bitmap. Quality 95: visually the same as 100 at about a third of
+    // the size. Runs on cameraExecutor, never the main thread.
+    private fun saveJpeg(
+        bitmap: Bitmap,
+        taken: Long = System.currentTimeMillis(),
+        writeExif: ((ExifInterface) -> Unit)? = null
+    ): Uri? {
         val values = ContentValues().apply {
             val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
-                .format(System.currentTimeMillis())
+                .format(taken)
             put(MediaStore.MediaColumns.DISPLAY_NAME, "S23U_" + timestamp + ".jpg")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
             put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/S23UltraCamera")
+            put(MediaStore.Images.Media.DATE_TAKEN, taken)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
 
@@ -1639,7 +1739,7 @@ class MainActivity : AppCompatActivity() {
                 return null
             }
             stream.use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 100, out)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Saving image failed", e)
@@ -1649,6 +1749,23 @@ class MainActivity : AppCompatActivity() {
         }
 
         bitmap.recycle()
+
+        // A missing EXIF block never costs the photo itself.
+        if (writeExif != null) {
+            try {
+                contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                    val exif = ExifInterface(pfd.fileDescriptor)
+                    writeExif(exif)
+                    exif.setAttribute(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL.toString()
+                    )
+                    exif.saveAttributes()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Writing EXIF failed", e)
+            }
+        }
 
         val done = ContentValues().apply {
             put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -1681,12 +1798,16 @@ class MainActivity : AppCompatActivity() {
         if (captureInProgress || countdownActive) return
 
         if (hiQEnabled) {
-            hiQEnabled = false
+            disableHiQ()
             pendingExposureIndex = currentExposureIndex
-            updateHiQButton()
             updateUi()
             bindCamera()
             Toast.makeText(this, "Hi-Q off", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (cameraProvider == null || camera == null) {
+            Toast.makeText(this, "The camera is still starting. Try again in a moment.", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -1704,6 +1825,7 @@ class MainActivity : AppCompatActivity() {
         lensFacing = CameraSelector.LENS_FACING_BACK
         flashMode = ImageCapture.FLASH_MODE_OFF
         currentZoomRatio = 1f
+        hiQZoom = 1f
         pendingZoomRatio = null
         pendingExposureIndex = currentExposureIndex
 
@@ -1747,9 +1869,49 @@ class MainActivity : AppCompatActivity() {
             statics,
             captureResults,
             currentExposureIndex * exposureStep,
-            currentZoomRatio.coerceIn(1f, HIQ_MAX_ZOOM)
+            hiQZoom.coerceIn(1f, HIQ_MAX_ZOOM)
         )
-        captureHiQFrame(capture, processor, 0, lut)
+
+        // Exposure and white balance are locked for the burst: frames whose
+        // brightness differs (auto-exposure drifting, flickering lights) were
+        // rejected by the merge, quietly leaving a single noisy frame.
+        val control = camera2Control
+        if (control == null) {
+            captureHiQFrame(capture, processor, 0, lut)
+            return
+        }
+        var started = false
+        val start = Runnable {
+            if (started) return@Runnable
+            started = true
+            if (isDestroyed) {
+                processor.close()
+                return@Runnable
+            }
+            captureHiQFrame(capture, processor, 0, lut)
+        }
+        try {
+            control.addCaptureRequestOptions(hiQLockOptions(true))
+                .addListener(start, ContextCompat.getMainExecutor(this))
+        } catch (e: Exception) {
+            Log.w(TAG, "Hi-Q exposure lock unavailable", e)
+        }
+        // Never wait long for the lock: the burst starts regardless.
+        mainHandler.postDelayed(start, HIQ_LOCK_WAIT_MS)
+    }
+
+    private fun hiQLockOptions(locked: Boolean): CaptureRequestOptions =
+        CaptureRequestOptions.Builder()
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, locked)
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, locked)
+            .build()
+
+    private fun unlockHiQExposure() {
+        try {
+            camera2Control?.addCaptureRequestOptions(hiQLockOptions(false))
+        } catch (e: Exception) {
+            Log.w(TAG, "Hi-Q exposure unlock failed", e)
+        }
     }
 
     // Takes one frame of the burst; each arriving frame is merged on the
@@ -1816,6 +1978,7 @@ class MainActivity : AppCompatActivity() {
 
     // A frame failed: develop the frames already captured, if any.
     private fun endHiQBurst(processor: HiQProcessor, lut: LutLook?, framesCaptured: Int) {
+        unlockHiQExposure()
         if (framesCaptured > 0) {
             finishHiQ(processor, lut)
             return
@@ -1828,6 +1991,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun finishHiQ(processor: HiQProcessor, lut: LutLook?) {
+        unlockHiQExposure()
         if (!isDestroyed) {
             binding.statusText.text = "Hi-Q • merging and developing…"
         }
@@ -1842,7 +2006,7 @@ class MainActivity : AppCompatActivity() {
                             "Hi-Q merged " + processor.frames + " frames, metadata from " +
                                 processor.metadataSource
                         )
-                        saveDeveloped(result)
+                        saveDeveloped(result, processor.shotInfo, processor.frames, processor.zoom)
                     } catch (t: Throwable) {
                         // Includes OutOfMemoryError: fail the shot, not the app.
                         Log.e(TAG, "Hi-Q processing failed", t)
@@ -1851,16 +2015,7 @@ class MainActivity : AppCompatActivity() {
                         processor.close()
                     }
 
-                runOnUiThread {
-                    if (isDestroyed) return@runOnUiThread
-                    finishCapture()
-                    if (uri != null) {
-                        rememberLastPhoto(uri)
-                        loadThumbnailAsync(uri)
-                    } else {
-                        toastCaptureFailed()
-                    }
-                }
+                runOnUiThread { deliverSaved(uri) }
             }
         } catch (e: RejectedExecutionException) {
             processor.close()
@@ -1871,7 +2026,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveDeveloped(result: HiQProcessor.Result): Uri? {
+    private fun saveDeveloped(result: HiQProcessor.Result, info: ShotInfo?, frames: Int, zoom: Float): Uri? {
+        val taken = System.currentTimeMillis()
         var bitmap = Bitmap.createBitmap(
             result.pixels, result.width, result.height, Bitmap.Config.ARGB_8888
         )
@@ -1881,7 +2037,37 @@ class MainActivity : AppCompatActivity() {
             if (rotated != bitmap) bitmap.recycle()
             bitmap = rotated
         }
-        return saveJpeg(bitmap)
+        return saveJpeg(bitmap, taken) { exif -> writeHiQExif(exif, info, frames, zoom, taken) }
+    }
+
+    // Camera details for a developed Hi-Q shot (there is no camera JPEG to copy them from).
+    private fun writeHiQExif(exif: ExifInterface, info: ShotInfo?, frames: Int, zoom: Float, taken: Long) {
+        exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER.replaceFirstChar { it.uppercase() })
+        exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+        exif.setAttribute(ExifInterface.TAG_SOFTWARE, "S23 Ultra Camera Hi-Q ($frames-frame RAW merge)")
+        writeExifTime(exif, taken)
+        info?.iso?.let { exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, it.toString()) }
+        info?.exposureNs?.let { ns ->
+            if (ns in 1..4_000_000_000L) {
+                exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, "$ns/1000000000")
+            }
+        }
+        info?.fNumber?.let { exif.setAttribute(ExifInterface.TAG_F_NUMBER, "${(it * 100).roundToInt()}/100") }
+        info?.focalMm?.let { exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "${(it * 100).roundToInt()}/100") }
+        if (zoom > 1.001f) {
+            exif.setAttribute(ExifInterface.TAG_DIGITAL_ZOOM_RATIO, "${(zoom * 100).roundToInt()}/100")
+        }
+    }
+
+    private fun writeExifTime(exif: ExifInterface, taken: Long) {
+        val time = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(taken)
+        val offset = SimpleDateFormat("XXX", Locale.US).format(taken)
+        exif.setAttribute(ExifInterface.TAG_DATETIME, time)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, time)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, time)
+        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME, offset)
+        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, offset)
+        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, offset)
     }
 
     private fun applyPreviewLook() {
@@ -1915,6 +2101,38 @@ class MainActivity : AppCompatActivity() {
             } else {
                 currentLook.label + " look on"
             }
+    }
+
+    /**
+     * A finished shot (main thread). Turning the phone recreates this screen,
+     * and a look or Hi-Q photo can still be processing then: it is shown on
+     * whichever screen is open now instead of being dropped silently.
+     */
+    private fun deliverSaved(uri: Uri?) {
+        if (!isDestroyed) {
+            finishCapture()
+            if (uri != null) {
+                rememberLastPhoto(uri)
+                loadThumbnailAsync(uri)
+            } else {
+                toastCaptureFailed()
+            }
+            return
+        }
+
+        val now = live
+        if (uri != null) {
+            // Remembered even with no screen open, for the next launch.
+            rememberLastPhoto(uri)
+        }
+        if (now == null || now === this || now.isDestroyed) return
+        if (uri != null) {
+            now.lastSavedUri = uri
+            now.loadThumbnailAsync(uri)
+            Toast.makeText(now, "Photo saved", Toast.LENGTH_SHORT).show()
+        } else {
+            now.toastCaptureFailed()
+        }
     }
 
     private fun finishCapture() {
@@ -2115,7 +2333,10 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
 
+        if (live === this) live = null
         mainHandler.removeCallbacksAndMessages(null)
+        // Lets a photo already processing finish and save (deliverSaved
+        // then shows it on the new screen after a rotation).
         cameraExecutor.shutdown()
     }
 
@@ -2140,6 +2361,51 @@ class MainActivity : AppCompatActivity() {
         // Max Hi-Q digital zoom (RAW crop + multi-frame upscale). Beyond this a
         // main-sensor crop gets too soft even with merging.
         private const val HIQ_MAX_ZOOM = 4f
+
+        // Longest wait for the exposure lock before a Hi-Q burst starts anyway.
+        private const val HIQ_LOCK_WAIT_MS = 400L
+
+        private const val JPEG_QUALITY = 95
+
+        // The screen on display now, so a photo that finishes processing after
+        // a rotation reaches it. Main thread only.
+        private var live: MainActivity? = null
+
+        // Camera capture details carried over when a look re-encodes the JPEG.
+        private val COPIED_EXIF_TAGS = listOf(
+            ExifInterface.TAG_MAKE,
+            ExifInterface.TAG_MODEL,
+            ExifInterface.TAG_DATETIME,
+            ExifInterface.TAG_DATETIME_ORIGINAL,
+            ExifInterface.TAG_DATETIME_DIGITIZED,
+            ExifInterface.TAG_OFFSET_TIME,
+            ExifInterface.TAG_OFFSET_TIME_ORIGINAL,
+            ExifInterface.TAG_OFFSET_TIME_DIGITIZED,
+            ExifInterface.TAG_SUBSEC_TIME,
+            ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+            ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
+            ExifInterface.TAG_EXPOSURE_TIME,
+            ExifInterface.TAG_F_NUMBER,
+            ExifInterface.TAG_APERTURE_VALUE,
+            ExifInterface.TAG_MAX_APERTURE_VALUE,
+            ExifInterface.TAG_SHUTTER_SPEED_VALUE,
+            ExifInterface.TAG_BRIGHTNESS_VALUE,
+            ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+            ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+            ExifInterface.TAG_EXPOSURE_PROGRAM,
+            ExifInterface.TAG_EXPOSURE_MODE,
+            ExifInterface.TAG_METERING_MODE,
+            ExifInterface.TAG_FLASH,
+            ExifInterface.TAG_FOCAL_LENGTH,
+            ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+            ExifInterface.TAG_WHITE_BALANCE,
+            ExifInterface.TAG_DIGITAL_ZOOM_RATIO,
+            ExifInterface.TAG_SCENE_CAPTURE_TYPE,
+            ExifInterface.TAG_LENS_MAKE,
+            ExifInterface.TAG_LENS_MODEL,
+            ExifInterface.TAG_LENS_SPECIFICATION,
+            ExifInterface.TAG_COLOR_SPACE
+        )
 
         private val COUNTDOWN_TOKEN = Any()
     }

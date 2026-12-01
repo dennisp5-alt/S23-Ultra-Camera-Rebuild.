@@ -11,8 +11,8 @@ android {
         applicationId = "com.dennis.s23camera"
         minSdk = 29
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.13-hiqzoom"
+        versionCode = 15
+        versionName = "1.14-review-fixes"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -30,6 +30,14 @@ android {
                 keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
             }
         }
+        // Public test key (signing/README.md): without the secrets, every
+        // build is still signed the same way, so it installs over the last.
+        create("trial") {
+            storeFile = rootProject.file("signing/s23camera-test.jks")
+            storePassword = "s23cameratest"
+            keyAlias = "s23camera-test"
+            keyPassword = "s23cameratest"
+        }
     }
 
     buildTypes {
@@ -42,9 +50,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            if (releaseKeystore != null) {
-                signingConfig = signingConfigs.getByName("release")
-            }
+            signingConfig =
+                signingConfigs.getByName(if (releaseKeystore != null) "release" else "trial")
         }
     }
 
@@ -68,6 +75,8 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.constraintlayout:constraintlayout:2.2.0")
+    // Carries the camera's EXIF over to look / Hi-Q photos.
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
 
     // 1.5+ adds RAW capture (ImageCapture.OUTPUT_FORMAT_RAW) for Hi-Q.
     val cameraxVersion = "1.5.0"

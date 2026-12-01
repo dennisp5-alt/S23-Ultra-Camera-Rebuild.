@@ -9,6 +9,8 @@ import android.graphics.Shader
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
+import java.util.StringTokenizer
+import java.util.concurrent.ExecutorService
 
 /**
  * A camera "look": a 3D LUT (standard .cube file in assets/) applied to the
@@ -43,47 +45,52 @@ class LutLook(context: Context, private val assetName: String) {
         }
     }
 
+    // Runs on the main thread the first time a look is used, so it avoids
+    // regexes and boxed floats (36k lines; the old parser built a new Regex
+    // for every line and stalled start-up).
     private fun parseCube(context: Context) {
         var n = 0
-        val values = ArrayList<Float>(36000)
+        var values = FloatArray(0)
+        var count = 0
 
         context.assets.open(assetName).bufferedReader().useLines { lines ->
             for (raw in lines) {
                 val line = raw.trim()
-                if (line.isEmpty() || line.startsWith("#")) continue
+                if (line.isEmpty() || line[0] == '#') continue
 
-                when {
-                    line.startsWith("LUT_3D_SIZE", ignoreCase = true) -> {
-                        n = line.split(Regex("\\s+")).last().toInt()
+                val first = line[0]
+                if (first.isLetter()) {
+                    if (line.startsWith("LUT_3D_SIZE", ignoreCase = true)) {
+                        val parts = StringTokenizer(line)
+                        var last = ""
+                        while (parts.hasMoreTokens()) last = parts.nextToken()
+                        n = last.toInt()
+                        values = FloatArray(n * n * n * 3)
                     }
-                    line.startsWith("TITLE", ignoreCase = true) -> { /* ignore */ }
-                    line.startsWith("DOMAIN_MIN", ignoreCase = true) -> { /* ignore */ }
-                    line.startsWith("DOMAIN_MAX", ignoreCase = true) -> { /* ignore */ }
-                    line.startsWith("LUT_1D_SIZE", ignoreCase = true) -> { /* ignore */ }
-                    else -> {
-                        val parts = line.split(Regex("\\s+"))
-                        if (parts.size >= 3) {
-                            val r = parts[0].toFloatOrNull()
-                            val g = parts[1].toFloatOrNull()
-                            val b = parts[2].toFloatOrNull()
-                            if (r != null && g != null && b != null) {
-                                values.add(r); values.add(g); values.add(b)
-                            }
-                        }
-                    }
+                    // TITLE, DOMAIN_MIN/MAX, LUT_1D_SIZE: ignored.
+                    continue
                 }
+
+                val t = StringTokenizer(line)
+                if (t.countTokens() < 3 || count + 3 > values.size) continue
+                val r = t.nextToken().toFloatOrNull() ?: continue
+                val g = t.nextToken().toFloatOrNull() ?: continue
+                val b = t.nextToken().toFloatOrNull() ?: continue
+                values[count] = r
+                values[count + 1] = g
+                values[count + 2] = b
+                count += 3
             }
         }
 
-        if (n <= 0 || values.size != n * n * n * 3) {
+        if (n <= 0 || count != n * n * n * 3) {
             throw IllegalStateException(
-                "Bad cube: size=$n entries=${values.size / 3} expected=${n * n * n}"
+                "Bad cube: size=$n entries=${count / 3} expected=${n * n * n}"
             )
         }
 
         size = n
-        data = FloatArray(values.size)
-        for (i in values.indices) data[i] = values[i]
+        data = values
     }
 
     // ---- Saved-photo path: trilinear LUT over the whole bitmap ----
@@ -92,14 +99,16 @@ class LutLook(context: Context, private val assetName: String) {
      * Returns a new bitmap with the look applied. Runs on the CPU with
      * trilinear interpolation. Call this off the main thread.
      */
-    fun applyToBitmap(src: Bitmap): Bitmap {
+    fun applyToBitmap(src: Bitmap, pool: ExecutorService? = null): Bitmap {
         if (!isLoaded) return src
 
         val w = src.width
         val h = src.height
         val px = IntArray(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
-        applyToPixels(px, 0, px.size)
+        // Rows split across the pool's threads (a 12 MP photo on one core
+        // took a second or two).
+        RawPipeline.parallelFor(pool, h) { y0, y1 -> applyToPixels(px, y0 * w, y1 * w) }
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(px, 0, w, 0, 0, w, h)
@@ -211,17 +220,21 @@ class LutLook(context: Context, private val assetName: String) {
         }
         lutBmp.setPixels(lpx, 0, n * n, 0, 0, n * n, n)
 
-        val shader = RuntimeShader(agsl(n))
-        shader.setInputShader(
-            "lut",
-            BitmapShader(lutBmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-        )
+        val shader = RuntimeShader(agsl())
+        // Bilinear sampling inside each blue tile + a blend between the two
+        // nearest tiles = trilinear, like the saved photo (nearest-neighbour
+        // showed banding in skies).
+        val lutShader =
+            BitmapShader(lutBmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                filterMode = BitmapShader.FILTER_MODE_LINEAR
+            }
+        shader.setInputShader("lut", lutShader)
         shader.setFloatUniform("n", n.toFloat())
 
         return RenderEffect.createRuntimeShaderEffect(shader, "content")
     }
 
-    private fun agsl(n: Int): String = """
+    private fun agsl(): String = """
         uniform shader content;
         uniform shader lut;
         uniform float n;
@@ -230,16 +243,20 @@ class LutLook(context: Context, private val assetName: String) {
             half4 c = content.eval(coord);
             float nm1 = n - 1.0;
 
-            // nearest-neighbour LUT lookup (preview quality; saved photo is trilinear)
-            float ri = floor(clamp(c.r, 0.0, 1.0) * nm1 + 0.5);
-            float gi = floor(clamp(c.g, 0.0, 1.0) * nm1 + 0.5);
-            float bi = floor(clamp(c.b, 0.0, 1.0) * nm1 + 0.5);
+            // Red and green: bilinear inside a tile (texel centres at +0.5,
+            // so the filter never reads the neighbouring tile).
+            float rx = clamp(c.r, 0.0, 1.0) * nm1 + 0.5;
+            float gy = clamp(c.g, 0.0, 1.0) * nm1 + 0.5;
 
-            float x = bi * n + ri + 0.5;
-            float y = gi + 0.5;
+            // Blue: blend the two nearest tiles.
+            float bf = clamp(c.b, 0.0, 1.0) * nm1;
+            float b0 = floor(bf);
+            float b1 = min(b0 + 1.0, nm1);
+            float t = bf - b0;
 
-            half4 mapped = lut.eval(float2(x, y));
-            return half4(mapped.rgb, c.a);
+            half4 lo = lut.eval(float2(b0 * n + rx, gy));
+            half4 hi = lut.eval(float2(b1 * n + rx, gy));
+            return half4(mix(lo.rgb, hi.rgb, half(t)), c.a);
         }
     """.trimIndent()
 

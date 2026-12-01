@@ -884,8 +884,8 @@ object RawPipeline {
     ): ShortArray {
         val cw = (cropW and 1.inv()).coerceIn(2, w)
         val ch = (cropH and 1.inv()).coerceIn(2, h)
-        val ox = ((w - cw) / 2) and 1.inv()
-        val oy = ((h - ch) / 2) and 1.inv()
+        val ox = cropOrigin(w, cw)
+        val oy = cropOrigin(h, ch)
         val out = ShortArray(cw * ch)
         var dy = 0
         while (dy < ch) {
@@ -893,6 +893,46 @@ object RawPipeline {
             dy++
         }
         return out
+    }
+
+    /** The even top-left corner [cropBayerCentered] uses for a centred crop. */
+    fun cropOrigin(full: Int, crop: Int): Int = ((full - crop) / 2) and 1.inv()
+
+    /**
+     * The part of a full-frame lens shading grid that covers a centred crop,
+     * resampled to the same grid size. A zoomed (cropped) Hi-Q frame still
+     * needs shading correction toward its edges; dropping it left the corners
+     * of 1.2x-2x shots darker and tinted.
+     */
+    fun cropShading(s: Shading, fullW: Int, fullH: Int, cropW: Int, cropH: Int): Shading {
+        if (cropW >= fullW && cropH >= fullH) return s
+        val ox = cropOrigin(fullW, cropW)
+        val oy = cropOrigin(fullH, cropH)
+        val g = FloatArray(s.gains.size)
+        for (r in 0 until s.rows) {
+            // Pixel position of this grid row inside the full frame, then in
+            // the full grid's own coordinates.
+            val py = oy + r * (cropH - 1).toFloat() / (s.rows - 1)
+            val gy = (py * (s.rows - 1) / (fullH - 1)).coerceIn(0f, (s.rows - 1).toFloat())
+            val r0 = min(gy.toInt(), s.rows - 2)
+            val fy = gy - r0
+            for (c in 0 until s.cols) {
+                val px = ox + c * (cropW - 1).toFloat() / (s.cols - 1)
+                val gx = (px * (s.cols - 1) / (fullW - 1)).coerceIn(0f, (s.cols - 1).toFloat())
+                val c0 = min(gx.toInt(), s.cols - 2)
+                val fx = gx - c0
+                for (p in 0 until 4) {
+                    val g00 = s.gains[(r0 * s.cols + c0) * 4 + p]
+                    val g01 = s.gains[(r0 * s.cols + c0 + 1) * 4 + p]
+                    val g10 = s.gains[((r0 + 1) * s.cols + c0) * 4 + p]
+                    val g11 = s.gains[((r0 + 1) * s.cols + c0 + 1) * 4 + p]
+                    val top = g00 + (g01 - g00) * fx
+                    val bot = g10 + (g11 - g10) * fx
+                    g[(r * s.cols + c) * 4 + p] = top + (bot - top) * fy
+                }
+            }
+        }
+        return Shading(s.cols, s.rows, g)
     }
 
     /** Even value nearest to v, at least 2 and at most max. */
