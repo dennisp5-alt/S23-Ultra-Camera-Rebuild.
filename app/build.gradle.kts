@@ -11,8 +11,8 @@ android {
         applicationId = "com.dennis.s23camera"
         minSdk = 29
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.14-review-fixes"
+        versionCode = 16
+        versionName = "1.15-jpeg100"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

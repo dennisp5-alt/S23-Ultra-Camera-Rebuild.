@@ -1707,8 +1707,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // Writes the bitmap as a JPEG to MediaStore, then its EXIF, and recycles
-    // the bitmap. Quality 95: visually the same as 100 at about a third of
-    // the size. Runs on cameraExecutor, never the main thread.
+    // the bitmap. Runs on cameraExecutor, never the main thread.
     private fun saveJpeg(
         bitmap: Bitmap,
         taken: Long = System.currentTimeMillis(),
@@ -2365,7 +2364,9 @@ class MainActivity : AppCompatActivity() {
         // Longest wait for the exposure lock before a Hi-Q burst starts anyway.
         private const val HIQ_LOCK_WAIT_MS = 400L
 
-        private const val JPEG_QUALITY = 95
+        // Maximum JPEG quality for look and Hi-Q photos (largest files, no
+        // compression loss for editing in Lightroom).
+        private const val JPEG_QUALITY = 100
 
         // The screen on display now, so a photo that finishes processing after
         // a rotation reaches it. Main thread only.
