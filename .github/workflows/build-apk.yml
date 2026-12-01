@@ -14,7 +14,9 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
-      contents: read
+      # write: to publish each tested build as a pre-release with a direct
+      # download link (Actions artifacts need a GitHub login and expire).
+      contents: write
 
     steps:
       - name: Checkout code
@@ -38,9 +40,14 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-      # Signed release build when the 4 SIGNING_* secrets exist (same key every
-      # run, so each new APK installs over the previous one). Without them it
-      # falls back to a debug build, which gets a NEW random key every run.
+      - name: Unit tests (Hi-Q maths)
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
+
+      # Always an optimised (R8) release build, which is also what makes Hi-Q
+      # fast: a debug build runs its maths several times slower. Signed with
+      # your private key when the 4 SIGNING_* secrets exist, otherwise with
+      # the public test key in signing/ - the same key every run, so each
+      # build installs over the previous one either way.
       - name: Build APK
         shell: bash
         env:
@@ -56,29 +63,26 @@ jobs:
           if [ -n "${SIGNING_KEYSTORE_BASE64:-}" ]; then
             echo "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
             export SIGNING_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
-            gradle --no-daemon --stacktrace :app:assembleRelease
-            BUILT="$(find app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)"
             KIND="release"
           else
-            echo "::warning::SIGNING_* secrets not set - building a DEBUG APK. Its signature changes every run, so it cannot install over the previous build."
-            # The unsigned release build isn't uploaded; it only proves the
-            # shrunk (R8) release still compiles before signing is set up.
-            gradle --no-daemon --stacktrace :app:assembleDebug :app:assembleRelease
-            BUILT="$(find app/build/outputs/apk/debug -type f -name '*.apk' | head -n 1)"
-            KIND="debug"
+            echo "::notice::SIGNING_* secrets not set - signing with the public test key (signing/README.md)."
+            KIND="test"
           fi
+          gradle --no-daemon --stacktrace :app:assembleRelease
+          BUILT="$(find app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)"
 
           if [ -z "$BUILT" ]; then
             echo "::error::No APK was produced."
             exit 1
           fi
 
-          OUT="S23-Ultra-Camera-v${VERSION}-${KIND}-build${GITHUB_RUN_NUMBER}.apk"
+          OUT="S23-Ultra-Camera-v${VERSION}-${KIND}.apk"
           cp "$BUILT" "$OUT"
           ls -lh "$OUT"
 
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "APK_PATH=$OUT" >> "$GITHUB_ENV"
-          echo "APK_NAME=${OUT%.apk}" >> "$GITHUB_ENV"
+          echo "APK_NAME=${OUT%.apk}-build${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -87,3 +91,22 @@ jobs:
           path: ${{ env.APK_PATH }}
           if-no-files-found: error
           retention-days: 14
+
+      # Direct download link: github.com/<repo>/releases/download/camera-v<version>/<apk>
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -eu
+          TAG="camera-v${VERSION}"
+          SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+          NOTES="Test build ${VERSION} from ${{ github.head_ref || github.ref_name }} (${SHA:0:7}), run ${GITHUB_RUN_NUMBER}. Unit tests passed."
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes "$NOTES" --prerelease -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$APK_PATH" --title "S23 Ultra Camera $VERSION" \
+              --notes "$NOTES" --prerelease --target "$SHA" -R "$GITHUB_REPOSITORY"
+          fi
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$APK_PATH"
